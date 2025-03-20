@@ -16,7 +16,7 @@
    Contributing authors:
       Efstratios M Kritikos, California Institute of Technology
       (Implemented original version in LAMMMPS Aug 2019)
-      Navraj S Lalli, Imperial College London
+      Navraj S Lalli, Imperial College London (navrajsinghlalli@gmail.com)
       (Reimplemented QTPIE as a new fix in LAMMPS Aug 2024 and extended functionality)
 ------------------------------------------------------------------------- */
 
@@ -81,8 +81,9 @@ FixQtpieReaxFF::FixQtpieReaxFF(LAMMPS *lmp, int narg, char **arg) :
 
   imax = 200;
   maxwarn = 1;
+  scale = 1.0;
 
-  if ((narg < 9) || (narg > 12)) error->all(FLERR,"Illegal fix {} command", style);
+  if ((narg < 9) || (narg > 14)) error->all(FLERR,"Illegal fix {} command", style);
 
   nevery = utils::inumeric(FLERR,arg[3],false,lmp);
   if (nevery <= 0) error->all(FLERR,"Illegal fix {} command", style);
@@ -100,6 +101,11 @@ FixQtpieReaxFF::FixQtpieReaxFF(LAMMPS *lmp, int narg, char **arg) :
       if (iarg+1 > narg-1)
         error->all(FLERR,"Illegal fix {} command", style);
       imax = utils::numeric(FLERR,arg[iarg+1],false,lmp);
+      iarg++;
+    } else if (strcmp(arg[iarg],"scale") == 0) {
+      if (iarg+1 > narg-1)
+        error->all(FLERR,"Illegal fix {} command", style);
+      scale = utils::numeric(FLERR,arg[iarg+1],false,lmp);
       iarg++;
     } else error->all(FLERR,"Illegal fix {} command", style);
     iarg++;
@@ -179,7 +185,8 @@ FixQtpieReaxFF::~FixQtpieReaxFF()
 
 void FixQtpieReaxFF::post_constructor()
 {
-  if (lmp->citeme) lmp->citeme->add(cite_fix_qtpie_reax);
+  if (utils::strmatch(style,"^qtpie/reax"))
+    if (lmp->citeme) lmp->citeme->add(cite_fix_qtpie_reax);
 
   grow_arrays(atom->nmax);
   for (int i = 0; i < atom->nmax; i++)
@@ -481,7 +488,12 @@ void FixQtpieReaxFF::init()
     if (efield->varflag == FixEfield::ATOM && efield->pstyle != FixEfield::ATOM)
       error->all(FLERR,"Atom-style external electric field requires atom-style "
                        "potential variable when used with fix {}", style);
+  } else {
+    if (utils::strmatch(style,"^qeqr/reax") && comm->me == 0)
+      error->warning(FLERR, "Use fix qeq/reaxff instead of fix {} when not using fix efield\n",
+                     style);
   }
+
 
   // we need a half neighbor list w/ Newton off
   // built whenever re-neighboring occurs
@@ -1172,7 +1184,7 @@ void FixQtpieReaxFF::calc_chi_eff()
           } else { // atom-style potential from FixEfield
             phib = efield->efield[j][3];
           }
-          sum_n += (chia - chib + phia - phib) * overlap;
+          sum_n += (chia - chib + scale * (phia - phib)) * overlap;
         } else {
           sum_n += (chia - chib) * overlap;
         }
