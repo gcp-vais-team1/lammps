@@ -191,7 +191,7 @@ FixBondReact::FixBondReact(LAMMPS *lmp, int narg, char **arg) :
 
   int iarg = 3;
   stabilization_flag = 0;
-  reset_mol_ids_flag = 1;
+  molid_mode = Reset_mol_ids::Yes;
   int num_common_keywords = 2;
   for (int m = 0; m < num_common_keywords; m++) {
     if (strcmp(arg[iarg],"stabilization") == 0) {
@@ -208,14 +208,18 @@ FixBondReact::FixBondReact(LAMMPS *lmp, int narg, char **arg) :
     } else if (strcmp(arg[iarg],"reset_mol_ids") == 0) {
       if (iarg+2 > narg) error->all(FLERR,"Illegal fix bond/react command: "
                                     "'reset_mol_ids' keyword has too few arguments");
-      reset_mol_ids_flag = utils::logical(FLERR,arg[iarg+1],false,lmp);
+      std::string str = arg[iarg+1];
+      if (str == "yes") molid_mode = Reset_mol_ids::Yes;
+      else if (str == "no") molid_mode = Reset_mol_ids::No;
+      else if (str == "molmap") molid_mode = Reset_mol_ids::Molmap;
+      else error->all(FLERR,"Unknown option for 'reset_mol_ids' keyword");
       iarg += 2;
     } else if (strcmp(arg[iarg],"react") == 0) {
       break;
     } else error->all(FLERR,"Illegal fix bond/react command: unknown keyword");
   }
 
-  if (reset_mol_ids_flag) {
+  if (molid_mode == Reset_mol_ids::Yes) {
     delete reset_mol_ids;
     reset_mol_ids = new ResetAtomsMol(lmp);
     reset_mol_ids->create_computes(id,group->names[igroup]);
@@ -461,6 +465,8 @@ FixBondReact::FixBondReact(LAMMPS *lmp, int narg, char **arg) :
   memory->create(delete_atoms,max_natoms,nreacts,"bond/react:delete_atoms");
   memory->create(create_atoms,max_natoms,nreacts,"bond/react:create_atoms");
   memory->create(chiral_atoms,max_natoms,6,nreacts,"bond/react:chiral_atoms");
+  memory->create(newmolids,max_natoms,nreacts,"bond/react:newmolids");
+  memory->create(nnewmolids,nreacts,"bond/react:nnewmolids");
   memory->create(mol_total_charge,nreacts,"bond/react:mol_total_charge");
 
   for (int j = 0; j < nreacts; j++) {
@@ -470,6 +476,8 @@ FixBondReact::FixBondReact(LAMMPS *lmp, int narg, char **arg) :
       custom_charges[i][j] = 1; // update all partial charges by default
       delete_atoms[i][j] = 0;
       create_atoms[i][j] = 0;
+      newmolids[i][j] = 0;
+      nnewmolids[j] = 0;
       for (int k = 0; k < 6; k++) {
         chiral_atoms[i][k][j] = 0;
       }
@@ -481,6 +489,44 @@ FixBondReact::FixBondReact(LAMMPS *lmp, int narg, char **arg) :
     }
     for (int i = 0; i < max_rate_limit_steps; i++) {
       store_rxn_count[i][j] = -1;
+    }
+  }
+
+  if (molid_mode == Reset_mol_ids::Molmap) {
+    for (int myrxn = 0; myrxn < nreacts; myrxn++) {
+      onemol = atom->molecules[unreacted_mol[myrxn]];
+      twomol = atom->molecules[reacted_mol[myrxn]];
+      if (!onemol->moleculeflag || !twomol->moleculeflag) {
+        if (comm->me == 0)
+          error->warning(FLERR,"Fix bond/react ('reset_mol_ids molmap' option): Pre- and post-reaction templates must "
+                               "both contain a 'Molecules' section for molecule IDs to be updated for a given reaction");
+        break;
+      }
+    }
+    // 'new' mol IDs are ones that exist in post-reaction but not in pre-reaction
+    // let's condense these and shift to be indexed from 1
+    for (int myrxn = 0; myrxn < nreacts; myrxn++) {
+      onemol = atom->molecules[unreacted_mol[myrxn]];
+      twomol = atom->molecules[reacted_mol[myrxn]];
+      if (onemol->moleculeflag && twomol->moleculeflag) {
+        for (int j = 0; j < twomol->natoms; j++) {
+          if (newmolids[j][myrxn] != 0) continue;
+          int molid_isnew = 1;
+          for (int k = 0; k < onemol->natoms; k++) {
+            if (twomol->molecule[j] == onemol->molecule[k]) {
+              molid_isnew = 0;
+              break;
+            }
+          }
+          if (molid_isnew == 1) {
+            nnewmolids[myrxn]++;
+            for (int k = j; k < twomol->natoms; k++) {
+              if (twomol->molecule[k] == twomol->molecule[j])
+                newmolids[k][myrxn] = nnewmolids[myrxn];
+            }
+          }
+        }
+      }
     }
   }
 
@@ -637,6 +683,8 @@ FixBondReact::~FixBondReact()
   memory->destroy(delete_atoms);
   memory->destroy(create_atoms);
   memory->destroy(chiral_atoms);
+  memory->destroy(newmolids);
+  memory->destroy(nnewmolids);
   memory->destroy(mol_total_charge);
   if (vvec != nullptr) memory->destroy(vvec);
 
@@ -3102,7 +3150,83 @@ void FixBondReact::update_everything()
     }
     delete [] noccur;
 
+    // find current max molecule ID and shift for each proc
+    tagint moloffset = 0;
+    if (molid_mode == Reset_mol_ids::Molmap) {
+      tagint maxmol_all = 0;
+      for (int i = 0; i < atom->nlocal; i++) maxmol_all = MAX(maxmol_all, atom->molecule[i]);
+      MPI_Allreduce(MPI_IN_PLACE, &maxmol_all, 1, MPI_LMP_TAGINT, MPI_MAX, world);
+      // find number of new molids needed for each proc
+      if (pass == 0) {
+        tagint molcreate = 0;
+        for (int i = 0; i < update_num_mega; i++) {
+          rxnID = update_mega_glove[0][i];
+          molcreate += nnewmolids[rxnID];
+        }
+        MPI_Scan(&molcreate, &moloffset, 1, MPI_LMP_TAGINT, MPI_SUM, world);
+        moloffset = moloffset - molcreate + maxmol_all;
+      }
+      if (pass == 1) moloffset = maxmol_all;
+    }
+
     if (update_num_mega == 0) continue;
+
+    // for 'reset_mol_ids molmap', update molecule IDs
+    // assumes consistent molecule IDs in pre- and post-reaction template
+    // NOTE: all procs assumed to have same update_mega_glove for second pass
+    // NOTE: must be done before add atoms, because add_atoms deletes ghost info
+    if (molid_mode == Reset_mol_ids::Molmap) {
+      for (int i = 0; i < update_num_mega; i++) {
+        rxnID = update_mega_glove[0][i];
+        onemol = atom->molecules[unreacted_mol[rxnID]];
+        twomol = atom->molecules[reacted_mol[rxnID]];
+        if (!onemol->moleculeflag || !twomol->moleculeflag) continue;
+        tagint molmapid = -1;
+        for (int j = 0; j < twomol->natoms; j++) {
+          int neednewid = 0;
+          tagint *thismolid;
+          if (create_atoms[j][rxnID] == 1) {
+            for (auto & myaddatom : addatoms) {
+              if (myaddatom.tag == update_mega_glove[j+1][i]) {
+                thismolid = &(myaddatom.molecule);
+                neednewid = 1;
+                break;
+              }
+            }
+          } else {
+            int jj = equivalences[j][1][rxnID]-1;
+            int jlocal = atom->map(update_mega_glove[jj+1][i]);
+            if (jlocal < nlocal && jlocal >= 0) {
+              thismolid = &(atom->molecule[jlocal]);
+              neednewid = 1;
+            }
+          }
+          if (neednewid == 1) {
+            if (newmolids[j][rxnID] != 0) {
+              molmapid = moloffset + newmolids[j][rxnID];
+            } else {
+              for (int k = 0; k < onemol->natoms; k++) {
+                if (twomol->molecule[j] == onemol->molecule[k]) {
+                  int klocal = atom->map(update_mega_glove[k+1][i]);
+                  if (klocal >= 0) {
+                    molmapid = atom->molecule[klocal];
+                    break;
+                  }
+                }
+              }
+            }
+            if (molmapid != -1) {
+              *thismolid = molmapid;
+            } else {
+              error->one(FLERR,"Fix bond/react: unable to assign molecule ID using 'molmap' option. "
+                                  "Need ghost atoms from further away");
+            }
+            thismolid = nullptr;
+          }
+        }
+        moloffset += nnewmolids[rxnID];
+      }
+    }
 
     // insert all atoms for all rxns here
     if (inserted_atoms_flag == 1) {
@@ -3695,6 +3819,10 @@ int FixBondReact::insert_atoms_setup(tagint **my_update_mega_glove, int iupdate)
   double *newcoord;
   double t,delx,dely,delz,rsq;
 
+  double **x = atom->x;
+  int nlocal = atom->nlocal;
+  int dimension = domain->dimension;
+
   memory->create(coords,twomol->natoms,3,"bond/react:coords");
   memory->create(imageflags,twomol->natoms,"bond/react:imageflags");
 
@@ -3706,17 +3834,6 @@ int FixBondReact::insert_atoms_setup(tagint **my_update_mega_glove, int iupdate)
     sublo = domain->sublo_lamda;
     subhi = domain->subhi_lamda;
   }
-
-  // find current max atom and molecule IDs
-  double **x = atom->x;
-  tagint *molecule = atom->molecule;
-  int nlocal = atom->nlocal;
-
-  tagint maxmol_all = 0;;
-  for (int i = 0; i < nlocal; i++) maxmol_all = MAX(maxmol_all,molecule[i]);
-  MPI_Allreduce(MPI_IN_PLACE,&maxmol_all,1,MPI_LMP_TAGINT,MPI_MAX,world);
-
-  int dimension = domain->dimension;
 
   // only proc that owns reacting atom (use ibonding),
   // fits post-reaction template to reaction site, for creating atoms
@@ -3895,17 +4012,9 @@ int FixBondReact::insert_atoms_setup(tagint **my_update_mega_glove, int iupdate)
         // locally update mega_glove
         my_update_mega_glove[preID][iupdate] = myaddatom.tag;
 
-        // !! could do better job choosing mol ID for added atoms
-        if (atom->molecule_flag) {
-          if (twomol->moleculeflag) {
-            myaddatom.molecule = maxmol_all + twomol->molecule[m];
-          } else {
-            myaddatom.molecule = maxmol_all + 1;
-          }
-        }
-
         myaddatom.mask = 1 | groupbit;
         myaddatom.image = imageflags[m];
+        if (atom->molecule_flag) myaddatom.molecule = 0;
 
         // guess a somewhat reasonable initial velocity based on reaction site
         // further control is possible using bond_react_MASTER_group
@@ -4104,6 +4213,12 @@ void FixBondReact::Equivalences(char *line, int myrxn)
     reverse_equiv[tmp1-1][0][myrxn] = tmp1;
     reverse_equiv[tmp1-1][1][myrxn] = tmp2;
   }
+  // sanity check for one-to-one mapping for equivalences
+  for (int i = 0; i < twomol->natoms; i++)
+    for (int j = i+1; j < twomol->natoms; j++)
+      if (equivalences[i][0][myrxn] == equivalences[j][0][myrxn] ||
+          equivalences[i][1][myrxn] == equivalences[j][1][myrxn])
+        error->one(FLERR,"Fix bond/react: Repeated atoms IDs in Equivalences section");
 }
 
 void FixBondReact::DeleteAtoms(char *line, int myrxn)
@@ -4391,7 +4506,7 @@ void FixBondReact::post_integrate_respa(int ilevel, int /*iloop*/)
 
 void FixBondReact::post_force(int /*vflag*/)
 {
-  if (reset_mol_ids_flag) reset_mol_ids->reset();
+  if (molid_mode == Reset_mol_ids::Yes) reset_mol_ids->reset();
 }
 
 /* ---------------------------------------------------------------------- */
